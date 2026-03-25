@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 """
 GmailJanitor — AI-powered Gmail cleanup agent.
 
@@ -16,12 +18,83 @@ Usage:
 
 import argparse
 import json
+import signal
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent / ".env", override=True)
 
 import anthropic
 
 import gmail_client as gmail
+
+# ── Persistence files ─────────────────────────────────────────────────────────
+
+AUDIT_LOG_FILE = Path("janitor_audit.jsonl")
+ERROR_LOG_FILE = Path("janitor_errors.jsonl")
+STATE_FILE = Path("janitor_state.json")
+
+
+def _append_jsonl(path: Path, entry: dict) -> None:
+    """Atomically append one JSON object per line."""
+    with open(path, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def write_audit_entry(
+    reason: str,
+    message_ids: list[str],
+    count: int,
+    dry_run: bool,
+    trashed_ids: list[str] | None = None,
+    errors: list[dict] | None = None,
+) -> None:
+    """Persist a deletion record to the audit log."""
+    _append_jsonl(AUDIT_LOG_FILE, {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "reason": reason,
+        "requested_ids": message_ids,
+        "trashed_ids": trashed_ids or message_ids,
+        "count": count,
+        "dry_run": dry_run,
+        "errors": errors or [],
+    })
+
+
+def write_error_entry(tool: str, error: str, context: dict | None = None) -> None:
+    """Persist an error to the error log."""
+    _append_jsonl(ERROR_LOG_FILE, {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "tool": tool,
+        "error": error,
+        "context": context or {},
+    })
+
+
+def save_state(state: dict) -> None:
+    """Write current session state to disk."""
+    state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+def load_state() -> dict | None:
+    """Load saved session state, or None if no state file exists."""
+    if not STATE_FILE.exists():
+        return None
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def clear_state() -> None:
+    """Remove the state file after a successful session."""
+    if STATE_FILE.exists():
+        STATE_FILE.unlink()
 
 # ── Tool definitions Claude can call ─────────────────────────────────────────
 
@@ -150,9 +223,28 @@ Report each trash operation with the count and reason. Keep a running total."""
 
 # ── Agent loop ────────────────────────────────────────────────────────────────
 
-def run_janitor(dry_run: bool, max_delete: int) -> None:
+def run_janitor(dry_run: bool, max_delete: int, resume: bool = False) -> None:
     service = gmail.get_gmail_service()
     client = anthropic.Anthropic()
+
+    # ── Resume from saved state if requested ──────────────────────────────
+    total_deleted = 0
+    error_count = 0
+    session_start = datetime.now(timezone.utc).isoformat()
+
+    if resume:
+        saved = load_state()
+        if saved:
+            total_deleted = saved.get("total_deleted", 0)
+            error_count = saved.get("error_count", 0)
+            session_start = saved.get("session_start", session_start)
+            print(f"\n  Resuming session from {saved.get('updated_at', '?')}")
+            print(f"  Previously deleted: {total_deleted}/{max_delete}")
+            if total_deleted >= max_delete:
+                print("  Already at deletion limit. Nothing to do.")
+                return
+        else:
+            print("\n  No saved state found. Starting fresh.")
 
     mode_label = "DRY RUN — no emails will actually be deleted" if dry_run else "LIVE — emails moved to Trash (recoverable 30 days)"
     print(f"\n{'='*55}")
@@ -160,6 +252,8 @@ def run_janitor(dry_run: bool, max_delete: int) -> None:
     print(f"  Mode      : {mode_label}")
     print(f"  Max delete: {max_delete}")
     print(f"  Started   : {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    if resume and total_deleted > 0:
+        print(f"  Resumed   : {total_deleted} already deleted")
     print(f"{'='*55}\n")
 
     system = SYSTEM_PROMPT.format(
@@ -169,6 +263,7 @@ def run_janitor(dry_run: bool, max_delete: int) -> None:
         max_delete=max_delete,
     )
 
+    remaining_at_start = max_delete - total_deleted
     messages = [
         {
             "role": "user",
@@ -176,28 +271,66 @@ def run_janitor(dry_run: bool, max_delete: int) -> None:
                 "Please clean up my Gmail inbox. "
                 + ("This is a dry run — show me what you would delete without deleting anything. "
                    if dry_run else "")
-                + f"Maximum {max_delete} deletions. Go!"
+                + f"Maximum {remaining_at_start} deletions remaining. Go!"
             ),
         }
     ]
 
-    total_deleted = 0
-    audit_log: list[dict] = []
+    # ── Graceful shutdown on Ctrl+C ───────────────────────────────────────
+    interrupted = False
 
+    def _handle_sigint(sig, frame):
+        nonlocal interrupted
+        interrupted = True
+        print("\n\n  Interrupted! Saving state...")
+        save_state({
+            "session_start": session_start,
+            "total_deleted": total_deleted,
+            "error_count": error_count,
+            "max_delete": max_delete,
+            "dry_run": dry_run,
+        })
+        print(f"  State saved. Resume with: python janitor.py --resume")
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _handle_sigint)
+
+    # ── Agent loop ────────────────────────────────────────────────────────
     while True:
-        # Stream Claude's response
-        with client.messages.stream(
-            model="claude-opus-4-6",
-            max_tokens=4096,
-            thinking={"type": "adaptive"},
-            system=system,
-            tools=TOOLS,
-            messages=messages,
-        ) as stream:
-            for text in stream.text_stream:
-                print(text, end="", flush=True)
+        # Stream Claude's response (with retry on rate limit)
+        response = None
+        for attempt in range(5):
+            try:
+                with client.messages.stream(
+                    model="claude-opus-4-6",
+                    max_tokens=4096,
+                    thinking={"type": "adaptive"},
+                    system=system,
+                    tools=TOOLS,
+                    messages=messages,
+                ) as stream:
+                    for text in stream.text_stream:
+                        print(text, end="", flush=True)
 
-            response = stream.get_final_message()
+                    response = stream.get_final_message()
+                break
+            except anthropic.RateLimitError as e:
+                delay = 2 ** attempt * 15  # 15s, 30s, 60s, 120s, 240s
+                print(f"\n  [rate limit] Waiting {delay}s before retry ({attempt + 1}/5)...")
+                time.sleep(delay)
+                if attempt == 4:
+                    print("\n  [error] Rate limit persisted after 5 retries. Saving state.")
+                    save_state({
+                        "session_start": session_start,
+                        "total_deleted": total_deleted,
+                        "error_count": error_count,
+                        "max_delete": max_delete,
+                        "dry_run": dry_run,
+                    })
+                    raise
+
+        if response is None:
+            break
 
         if response.stop_reason == "end_turn":
             print("\n\n" + "="*55)
@@ -206,11 +339,22 @@ def run_janitor(dry_run: bool, max_delete: int) -> None:
                 print(f"  DRY RUN: would have deleted {total_deleted} emails.")
             else:
                 print(f"  Moved {total_deleted} emails to Trash.")
+            if error_count > 0:
+                print(f"  Errors: {error_count} (see {ERROR_LOG_FILE})")
+            print(f"  Audit log: {AUDIT_LOG_FILE}")
             print("="*55 + "\n")
+            clear_state()
             break
 
         if response.stop_reason != "tool_use":
             print(f"\n\n[Stopped: {response.stop_reason}]")
+            save_state({
+                "session_start": session_start,
+                "total_deleted": total_deleted,
+                "error_count": error_count,
+                "max_delete": max_delete,
+                "dry_run": dry_run,
+            })
             break
 
         # Append assistant turn (includes thinking + tool_use blocks)
@@ -258,11 +402,38 @@ def run_janitor(dry_run: bool, max_delete: int) -> None:
                     print(f"\n  Trashing {len(batch)} — {reason}")
                     result = gmail.trash_messages(service, batch, dry_run=dry_run)
                     count = result.get("would_trash" if dry_run else "trashed", 0)
+                    trashed_ids = result.get("trashed_ids", batch if dry_run else [])
+                    api_errors = result.get("errors", [])
+
+                    # Persist audit entry BEFORE updating counter
+                    write_audit_entry(
+                        reason=reason,
+                        message_ids=batch,
+                        count=count,
+                        dry_run=dry_run,
+                        trashed_ids=trashed_ids,
+                        errors=api_errors,
+                    )
+
                     total_deleted += count
                     print(f"  → {'Would trash' if dry_run else 'Trashed'}: {count}  |  total: {total_deleted}/{max_delete}")
-                    audit_log.append(
-                        {"reason": reason, "count": count, "ids": batch, "dry_run": dry_run}
-                    )
+
+                    # Log any per-message errors
+                    for err in api_errors:
+                        error_count += 1
+                        write_error_entry("trash_messages", err.get("error", "unknown"), {
+                            "message_id": err.get("id"),
+                            "reason": reason,
+                        })
+
+                    # Save state after each deletion batch
+                    save_state({
+                        "session_start": session_start,
+                        "total_deleted": total_deleted,
+                        "error_count": error_count,
+                        "max_delete": max_delete,
+                        "dry_run": dry_run,
+                    })
 
             elif name == "list_labels":
                 print()
@@ -288,6 +459,10 @@ def run_janitor(dry_run: bool, max_delete: int) -> None:
         messages.append({"role": "user", "content": tool_results})
         print()  # blank line before Claude's next response
 
+    # ── Final error summary ───────────────────────────────────────────────
+    if error_count > 0:
+        print(f"\n  ⚠ {error_count} error(s) occurred. Details in: {ERROR_LOG_FILE}")
+
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -300,6 +475,7 @@ Examples:
   python janitor.py --dry-run          Preview what would be deleted
   python janitor.py                    Run live (moves to Trash)
   python janitor.py --max-delete 50    Cap at 50 deletions
+  python janitor.py --resume           Resume an interrupted session
         """,
     )
     parser.add_argument(
@@ -314,13 +490,18 @@ Examples:
         metavar="N",
         help="Maximum number of emails to delete (default: 100).",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume a previously interrupted session from saved state.",
+    )
     args = parser.parse_args()
 
     if args.max_delete < 1:
         print("--max-delete must be at least 1")
         sys.exit(1)
 
-    run_janitor(dry_run=args.dry_run, max_delete=args.max_delete)
+    run_janitor(dry_run=args.dry_run, max_delete=args.max_delete, resume=args.resume)
 
 
 if __name__ == "__main__":
